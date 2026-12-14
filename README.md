@@ -73,6 +73,9 @@ cd nospeaker
 --external                           play through an external Magic Trackpad
 ```
 
+`--midi`, `--keys` and `--web` are new, and the latest release doesn't have them yet: until the next one,
+[build from source](#02--run-it) to play with them.
+
 **MIDI.** `--midi` adds a MIDI input called "nospeaker" that Logic, Ableton or any app that sends MIDI can
 play into, and it also listens to every MIDI keyboard that's connected. Up to three held notes sound at once,
 velocity sets loudness, and pitch bend (±2 semitones) and the sustain pedal work. The motor plays G2 to B7
