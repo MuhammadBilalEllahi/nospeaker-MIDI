@@ -1772,13 +1772,14 @@ let pianoPage = #"""
   button:hover { background: var(--ink); color: var(--paper); }
   #note { min-width: 9ch; text-align: center; font-weight: 700; }
   .piano { position: relative; display: flex; height: 220px; width: min(100%, 980px); touch-action: none; }
-  .white { flex: 1; border: 1px solid var(--ink); border-right: none; background: var(--paper); position: relative;
-           display: flex; align-items: flex-end; justify-content: center; padding-bottom: 8px; color: var(--dim); font-size: 11px; }
-  .white:last-of-type { border-right: 1px solid var(--ink); }
-  .black { position: absolute; top: 0; height: 60%; background: var(--ink); z-index: 2; border: 1px solid var(--ink);
-           display: flex; align-items: flex-end; justify-content: center; padding-bottom: 6px; color: var(--paper); font-size: 10px; }
-  .white.down { background: var(--ink); color: var(--paper); }
-  .black.down { background: var(--dim); }
+  /* The keys keep a piano's colours in light and dark mode alike. */
+  .white { flex: 1; border: 1px solid #111; border-right: none; background: #f4f4f4; position: relative;
+           display: flex; align-items: flex-end; justify-content: center; padding-bottom: 8px; color: #888; font-size: 11px; }
+  .white:last-of-type { border-right: 1px solid #111; }
+  .black { position: absolute; top: 0; height: 60%; background: #111; z-index: 2; border: 1px solid #111;
+           border-top: none; border-radius: 0 0 3px 3px; }
+  .white.down { background: #c8c8c8; }
+  .black.down { background: #555; }
   .quiet { opacity: .45; }
   footer { color: var(--dim); text-align: center; max-width: 70ch; }
   #status.off { color: #c33; }

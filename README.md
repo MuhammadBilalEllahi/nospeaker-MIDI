@@ -1,3 +1,5 @@
+A fork of [NO SPEAKER](https://github.com/os6/nospeaker) by [Cody Collier](https://x.com/codycollier), with `--midi`, `--keys` and `--web` added.
+
 ```text
 ────────────────────────  a90.com presents  ─────────────────────────
 
@@ -82,6 +84,8 @@ velocity sets loudness, and pitch bend (±2 semitones) and the sustain pedal wor
 (98 Hz to 3.9 kHz), so notes outside that range move by octaves until they fit. Notes from C5 to C7 are the
 loudest and cleanest.
 
+<img src="images/midikeys.jpg" width="560" alt="MidiKeys playing nospeaker --midi, each note printed in Terminal">
+
 **Keys.** `--keys` turns your Mac's keyboard into a piano, with nothing to install:
 
 ```text
@@ -95,10 +99,14 @@ Notes fade like a plucked string. Hold a key and the note holds: a terminal can'
 nospeaker listens for the key's auto-repeat instead, so tapping the same key twice within about half a second
 holds it rather than playing it again. Up to three notes sound at once.
 
+<img src="images/keys.jpg" width="560" alt="nospeaker --keys in Terminal, showing the key layout">
+
 **Web.** `--web` opens a piano page in your browser (any browser, Safari too) that plays the trackpad. Click or
 touch the keys, slide across them to glide, or play the same keys as `--keys`. Here a held key really holds, since
 a browser sees a key being let go. The page is served on your Mac only (127.0.0.1), at a secret address, so no
 other machine or web page can play it. Press ctrl-c in Terminal to stop.
+
+<img src="images/web.png" width="720" alt="The nospeaker --web piano page">
 
 No MIDI keyboard but want a piano on screen, or to play from your phone? Start `./nospeaker --midi` first,
 then play it with one of these:
