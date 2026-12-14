@@ -63,6 +63,7 @@ cd nospeaker
 ## 03 / play with it
 
 ```text
+./nospeaker                          a menu: the show, or MIDI, keys or the piano page
 ./nospeaker "hello there"            say anything
 ./nospeaker --voice Daniel "hello"   in another macOS voice
 ./nospeaker --sweep                  a rising tone, 100 Hz to 4 kHz
@@ -82,7 +83,8 @@ cd nospeaker
 play into, and it also listens to every MIDI keyboard that's connected. Up to three held notes sound at once,
 velocity sets loudness, and pitch bend (±2 semitones) and the sustain pedal work. The motor plays G2 to B7
 (98 Hz to 3.9 kHz), so notes outside that range move by octaves until they fit. Notes from C5 to C7 are the
-loudest and cleanest.
+loudest and cleanest. The show takes MIDI too: in its touch-to-play part, play a MIDI keyboard or MidiKeys
+instead of (or as well as) your finger.
 
 <img src="images/midikeys.jpg" width="560" alt="MidiKeys playing nospeaker --midi, each note printed in Terminal">
 

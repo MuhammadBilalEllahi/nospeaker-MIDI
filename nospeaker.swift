@@ -4,7 +4,7 @@
 // glass. This program drives that motor directly, through MultitouchSupport (a private macOS framework), and
 // uses it to talk, sing, play a beat, and turn into an instrument under your finger.
 //
-//   nospeaker                      the show: about a minute and a half, in the terminal
+//   nospeaker                      a menu: the show (about a minute and a half), or a way to play it
 //   nospeaker "any words"          say something
 //   nospeaker --sweep              a rising tone from 100 Hz to 4 kHz
 //   nospeaker --midi               play it from a MIDI keyboard or any music app
@@ -479,6 +479,7 @@ struct LiveState {
     var kick = -9.0, snare = -9.0, hat = -9.0
     var step = -1, bar = 0, bars = 4, bpm = 92.0
     var noteRow = -1, noteName = ""
+    var midiDown = false
     var touchSeen = false, touchDown = false, touchX = 0.5, touchY = 0.5, touchEnds = 0.0, touchWaitUntil = 0.0, touchMissed = false
     var waitingForKey = false
     var followOpenedAt = -9.0
@@ -701,14 +702,24 @@ func groove(bars: Int, rapBar: Int, rap: [Frame], rapText: String) {
 }
 
 /// Touch to play: the trackpad as an instrument. Slide for pitch (snapped to the motor's cleanest notes, with a
-/// glide), move up for more vibrato, press with more of your finger for louder.
+/// glide), move up for more vibrato, press with more of your finger for louder. A MIDI keyboard, MidiKeys or
+/// any music app can play it too, through the "nospeaker" MIDI input; a held MIDI note wins over the finger.
 func touchToPlay() {
     guard startTouch() else { live { $0.touchMissed = true }; pause(1.5); return }
     defer { stopTouch() }
+    let midiClient = startMIDI()
+    defer {
+        if let midiClient { MIDIClientDispose(midiClient) }
+        midi { $0 = MIDIState() }
+        live { $0.midiDown = false }
+    }
     live { $0.touchWaitUntil = now() + 8 }
     let waitEnd = now() + 8
-    while now() < waitEnd && !interrupted() && !contact.down { usleep(5000) }
-    guard contact.down else { live { $0.touchMissed = true }; pause(1.5); return }
+    while now() < waitEnd && !interrupted() && !contact.down && !midiHeld() {
+        RunLoop.main.run(mode: .default, before: Date())
+        usleep(5000)
+    }
+    guard contact.down || midiHeld() else { live { $0.touchMissed = true }; pause(1.5); return }
     let endAt = now() + 12
     live { $0.touchSeen = true; $0.touchEnds = endAt }
     let scale = ["G5", "A5", "B5", "C6", "E6", "F6", "G6", "A6", "B6", "C7"].map(hz)
@@ -717,6 +728,9 @@ func touchToPlay() {
     while now() < endAt && !interrupted() {
         let c = contact
         live { $0.touchDown = c.down; if c.down { $0.touchX = Double(c.x); $0.touchY = Double(c.y) } }
+        RunLoop.main.run(mode: .default, before: Date())
+        if playHeldSegment() { live { $0.midiDown = true }; continue }
+        live { $0.midiDown = false }
         guard c.down else { lastDown = false; usleep(3000); continue }
         if !lastDown { downAt = now() }
         lastDown = true
@@ -1250,13 +1264,14 @@ func drawTouch(_ cv: Canvas, _ s: LiveState, _ t: Double) {
         cv.text(rx, 11, "▶ PUT A FINGER ON", blink ? inkC : midC, bold: true)
         cv.text(rx, 12, "  THE TRACKPAD", blink ? inkC : midC, bold: true)
         cv.text(rx, 14, "glide lightly, no need to click", midC)
+        cv.text(rx, 15, "or play a MIDI keyboard", dimC)
         cv.text(rx, 16, String(format: "waiting %.0fs", max(0, s.touchWaitUntil - t)), dimC)
     } else {
         cv.text(rx, 10, "TOUCH TO PLAY", inkC, bold: true)
         cv.text(rx, 12, "slide left/right   pitch", bodyC)
         cv.text(rx, 13, "move up            vibrato", bodyC)
-        cv.text(rx, 14, "glide lightly, don't click", dimC)
-        let on = s.touchDown && t - s.lastPlay < 0.08
+        cv.text(rx, 14, s.midiDown ? "playing from MIDI" : "glide lightly, don't click", dimC)
+        let on = (s.touchDown || s.midiDown) && t - s.lastPlay < 0.08
         cv.text(rx, 16, "note", dimC); cv.text(rx + 6, 16, on ? s.noteName : "-", inkC, bold: true)
         cv.text(rx + 12, 16, on ? String(format: "%4.0f hz", s.hz) : "", midC)
         cv.text(rx, 17, asciiBar(on ? s.level : 0, width: 22), bodyC)
@@ -1490,7 +1505,7 @@ func show(visuals: Bool) {
     // 7. Your turn.
     if !stopRequested && !jumpToCredits { enter(.yourTurn, 7, "YOUR TURN"); say("“\(turnLine)”"); pause(0.3); talk(voices[turnLine]!, text: turnLine); pause(0.4) }
     // 8. Touch to play.
-    if !stopRequested && !jumpToCredits { enter(.touch, 8, "TOUCH TO PLAY"); say("touch the trackpad: slide for pitch (12 s)"); touchToPlay() }
+    if !stopRequested && !jumpToCredits { enter(.touch, 8, "TOUCH TO PLAY"); say("touch the trackpad, or play a MIDI keyboard: slide for pitch (12 s)"); touchToPlay() }
     // 9. Say anything (only with the screen: it needs typing).
     if !stopRequested && !jumpToCredits && visuals { enter(.say, 9, "SAY ANYTHING"); sayAnything() }
     // 10. Outro.
@@ -1597,6 +1612,18 @@ func receiveMIDI(_ list: UnsafePointer<MIDIEventList>) {
 /// Plays the trackpad from MIDI: a virtual input called "nospeaker" for any music app, and every MIDI
 /// keyboard that's connected (or gets connected). The last three notes held sound together.
 func playMIDI() {
+    print("MIDI: play notes into \"nospeaker\" from any music app, or from a connected keyboard.")
+    print("  range G2 to B7 (98 Hz to 3.9 kHz); notes outside it move by octaves. ctrl-c to stop.")
+    guard let client = startMIDI() else { fail("macOS wouldn't set up MIDI.", headline: "nospeaker can't play MIDI.") }
+    playHeldNotes()
+    MIDIClientDispose(client)
+}
+
+/// Starts listening for MIDI: a virtual input called "nospeaker", and every MIDI source that's connected or gets
+/// connected later (new ones are picked up while the main run loop runs). Notes land in `midiState`.
+/// Returns nil if macOS won't set up MIDI.
+func startMIDI() -> MIDIClientRef? {
+    midi { $0 = MIDIState() }
     var client = MIDIClientRef()
     var inPort = MIDIPortRef()
     var destination = MIDIEndpointRef()
@@ -1618,37 +1645,46 @@ func playMIDI() {
     guard status == noErr,
           MIDIDestinationCreateWithProtocol(client, "nospeaker" as CFString, ._1_0, &destination, { list, _ in receiveMIDI(list) }) == noErr,
           MIDIInputPortCreateWithProtocol(client, "nospeaker in" as CFString, ._1_0, &inPort, { list, _ in receiveMIDI(list) }) == noErr
-    else { fail("macOS wouldn't set up MIDI (error \(status)).", headline: "nospeaker can't play MIDI.") }
-
-    print("MIDI: play notes into \"nospeaker\" from any music app, or from a connected keyboard.")
-    print("  range G2 to B7 (98 Hz to 3.9 kHz); notes outside it move by octaves. ctrl-c to stop.")
+    else {
+        if status == noErr { MIDIClientDispose(client) }
+        return nil
+    }
     connectSources()
-
-    playHeldNotes()
-    MIDIClientDispose(client)
+    fflush(stdout)
+    return client
 }
 
-/// Plays the notes held in `midiState` until stopped: the last three together, loudest velocity sets the level.
-/// Shared by --midi and --web.
+/// True while any MIDI note is held (or kept on by the sustain pedal).
+func midiHeld() -> Bool { var held = false; midi { held = !$0.held.isEmpty }; return held }
+
+/// Plays the notes held in `midiState` until stopped. Shared by --midi and --web.
 func playHeldNotes() {
-    let maxVoices = 3
     while !interrupted() {
         // Let the main queue run, for keyboards connected while playing.
         RunLoop.main.run(mode: .default, before: Date())
-        var notes: [(note: Int, velocity: Int)] = [], bend = 0.0
-        midi { s in notes = Array(s.held.suffix(maxVoices)); bend = s.bend }
-        guard !notes.isEmpty else { usleep(2000); continue }
-        let tones = notes.map { (hz: midiHz(Double($0.note) + bend), amp: 1.0) }
-        let loudest = Double(notes.map(\.velocity).max()!) / 127
-        let level = Float(0.35 + 0.65 * loudest)
-        // About 10 ms, cut at a whole number of cycles of the lowest note so segments join without a click.
-        let low = tones.map(\.hz).min()!
-        let seg = max(1, (0.01 * low).rounded()) / low
-        let t0 = mach_absolute_time()
-        play(tones, ms: seg * 1000, level: level)
-        live { $0.noteName = noteName(tones.last!.hz) }
-        waitUntil(t0 + UInt64(seg * ticksPerSecond))
+        if !playHeldSegment() { usleep(2000) }
     }
+}
+
+/// Plays about 10 ms of the held MIDI notes: the last three together, the loudest velocity setting the level.
+/// Returns false, at once, if no note is held.
+@discardableResult
+func playHeldSegment() -> Bool {
+    let maxVoices = 3
+    var notes: [(note: Int, velocity: Int)] = [], bend = 0.0
+    midi { s in notes = Array(s.held.suffix(maxVoices)); bend = s.bend }
+    guard !notes.isEmpty else { return false }
+    let tones = notes.map { (hz: midiHz(Double($0.note) + bend), amp: 1.0) }
+    let loudest = Double(notes.map(\.velocity).max()!) / 127
+    let level = Float(0.35 + 0.65 * loudest)
+    // Cut at a whole number of cycles of the lowest note, so segments join without a click.
+    let low = tones.map(\.hz).min()!
+    let seg = max(1, (0.01 * low).rounded()) / low
+    let t0 = mach_absolute_time()
+    play(tones, ms: seg * 1000, level: level)
+    live { $0.noteName = noteName(tones.last!.hz) }
+    waitUntil(t0 + UInt64(seg * ticksPerSecond))
+    return true
 }
 
 // MARK: - Web (a piano page in the browser)
@@ -2005,6 +2041,48 @@ func playKeys() {
     }
 }
 
+// MARK: - Menu
+
+/// What plain `nospeaker` in a terminal offers: the show, or one of the ways to play it. Returns the flag of the
+/// mode picked, or nil for the show. q, esc or ctrl-c leaves.
+func pickMode() -> String? {
+    print("""
+
+    NO SPEAKER · your trackpad has no speaker, and it plays anyway
+
+      1  watch the show                    (return)
+      2  play it with MIDI                 a MIDI keyboard, MidiKeys or a phone app
+      3  play it with your keyboard        a s d f g h j k l, in this window
+      4  play it with a piano page         opens in your browser
+
+      q  quit
+    """)
+    fflush(stdout)
+    var saved = termios()
+    tcgetattr(STDIN_FILENO, &saved)
+    var raw = saved
+    raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw)
+    defer { tcsetattr(STDIN_FILENO, TCSANOW, &saved) }
+    var c: UInt8 = 0
+    while true {
+        if stopRequested || jumpToCredits { exit(0) }      // ctrl-c
+        guard waitForInput(ms: 100), read(STDIN_FILENO, &c, 1) == 1 else { continue }
+        switch c {
+        case UInt8(ascii: "1"), 10, 13: return nil
+        case UInt8(ascii: "2"): print("  2  MIDI\n"); return "--midi"
+        case UInt8(ascii: "3"): print("  3  keyboard\n"); return "--keys"
+        case UInt8(ascii: "4"): print("  4  piano page\n"); return "--web"
+        case UInt8(ascii: "q"), UInt8(ascii: "Q"): exit(0)
+        case 27:
+            if !waitForInput(ms: 30) { exit(0) }           // esc alone; arrow keys and the like are ignored
+            var b: UInt8 = 0
+            while waitForInput(ms: 30), read(STDIN_FILENO, &b, 1) == 1 { if (0x40...0x7E).contains(b) && b != UInt8(ascii: "[") { break } }
+        default: continue
+        }
+    }
+}
+
 // MARK: - Main
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -2021,7 +2099,8 @@ if flag("--help") || flag("-h") {
     NO SPEAKER · a90.com presents
     Your MacBook's trackpad has no speaker. This makes it talk anyway, through its haptic motor.
 
-      nospeaker                         the show (space skips a part, q goes to the end)
+      nospeaker                         a menu: the show, or MIDI, keys or the piano page
+                                        (in the show, space skips a part, q goes to the end)
       nospeaker "any words"             just say something
       nospeaker --sweep                 a rising tone, 100 Hz to 4 kHz
       nospeaker --midi                  play it from a MIDI keyboard or any music app
@@ -2059,11 +2138,20 @@ motor = openMotor()
 motorPointer = Unmanaged.passUnretained(motor! as AnyObject).toOpaque()
 
 let instruments = [(wantsMIDI, "--midi"), (wantsKeys, "--keys"), (wantsWeb, "--web")].filter(\.0).map(\.1)
-if !instruments.isEmpty {
-    if instruments.count > 1 { usageError("pick one of \(instruments.joined(separator: ", ")).") }
-    if wantsSweep || !args.isEmpty { usageError("\(instruments[0]) plays on its own: leave out --sweep and any words.") }
+if instruments.count > 1 { usageError("pick one of \(instruments.joined(separator: ", ")).") }
+if !instruments.isEmpty && (wantsSweep || !args.isEmpty) { usageError("\(instruments[0]) plays on its own: leave out --sweep and any words.") }
+var instrument = instruments.first
+// Plain `nospeaker` in a terminal asks what to play; return starts the show, as it always has.
+if instrument == nil && !wantsSweep && args.isEmpty && isatty(STDOUT_FILENO) == 1 && isatty(STDIN_FILENO) == 1 {
+    instrument = pickMode()
+}
+if let instrument {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
-    if wantsMIDI { playMIDI() } else if wantsKeys { playKeys() } else { playWeb() }
+    switch instrument {
+    case "--midi": playMIDI()
+    case "--keys": playKeys()
+    default: playWeb()
+    }
 } else if wantsSweep || !args.isEmpty {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
     if wantsSweep { print("sweeping 100 Hz → 4 kHz…"); sweep(seconds: 5) }
