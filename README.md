@@ -65,6 +65,7 @@ cd nospeaker
 ./nospeaker --voice Daniel "hello"   in another macOS voice
 ./nospeaker --sweep                  a rising tone, 100 Hz to 4 kHz
 ./nospeaker --midi                   play it from a MIDI keyboard or any music app
+./nospeaker --keys                   play it from your Mac's keyboard
 
 --dark                               white on black
 --plain                              no visuals, plain text
@@ -77,7 +78,20 @@ velocity sets loudness, and pitch bend (±2 semitones) and the sustain pedal wor
 (98 Hz to 3.9 kHz), so notes outside that range move by octaves until they fit. Notes from C5 to C7 are the
 loudest and cleanest.
 
-No MIDI keyboard? Start `./nospeaker --midi` first, then play it with one of these:
+**Keys.** `--keys` turns your Mac's keyboard into a piano, with nothing to install:
+
+```text
+   w e   t y u   o p        black keys
+  a s d f g h j k l ; '     white keys, from C
+
+  z / x  octave down / up     q or ctrl-c to stop
+```
+
+Notes fade like a plucked string. Hold a key and the note holds: a terminal can't see a key being let go, so
+nospeaker listens for the key's auto-repeat instead. Up to three notes sound at once.
+
+No MIDI keyboard but want a piano on screen, or to play from your phone? Start `./nospeaker --midi` first,
+then play it with one of these:
 
 ```text
 MidiKeys        free Mac app: a piano on screen, played with your Mac's keyboard

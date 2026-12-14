@@ -8,6 +8,7 @@
 //   nospeaker "any words"          say something
 //   nospeaker --sweep              a rising tone from 100 Hz to 4 kHz
 //   nospeaker --midi               play it from a MIDI keyboard or any music app
+//   nospeaker --keys               play it from the Mac's own keyboard
 //   options                        --voice <name> (any voice from `say -v '?'`), --dark, --plain, --external
 //
 // How it talks: macOS's own voice (`say`) speaks the line into memory. Every 10 ms, linear prediction finds
@@ -1643,6 +1644,115 @@ func playMIDI() {
     MIDIClientDispose(client)
 }
 
+// MARK: - Keys (the Mac's keyboard as a piano)
+
+/// A note struck on the keyboard. It fades like a plucked string, except while the key is held: a terminal
+/// only sees key presses, so a held key is told apart by its auto-repeats, which freeze the fade.
+struct KeyVoice {
+    var note: Int
+    var elapsed = 0.0       // seconds of fading so far
+    var lastEvent: Double
+    var events = 1
+}
+var keyVoices: [KeyVoice] = []
+var keyOctave = 5           // the a key plays C of this octave
+let keysLock = NSLock()
+
+/// a s d f g h j k l ; ' are the white keys from C; w e, t y u, o p are the black keys between them.
+let keyOffsets: [UInt8: Int] = [
+    UInt8(ascii: "a"): 0, UInt8(ascii: "w"): 1, UInt8(ascii: "s"): 2, UInt8(ascii: "e"): 3, UInt8(ascii: "d"): 4,
+    UInt8(ascii: "f"): 5, UInt8(ascii: "t"): 6, UInt8(ascii: "g"): 7, UInt8(ascii: "y"): 8, UInt8(ascii: "h"): 9,
+    UInt8(ascii: "u"): 10, UInt8(ascii: "j"): 11, UInt8(ascii: "k"): 12, UInt8(ascii: "o"): 13, UInt8(ascii: "l"): 14,
+    UInt8(ascii: "p"): 15, UInt8(ascii: ";"): 16, UInt8(ascii: "'"): 17,
+]
+
+func keyStruck(_ c: UInt8) {
+    let key = c >= 65 && c <= 90 ? c + 32 : c      // caps lock or shift: same key
+    if key == UInt8(ascii: "z") || key == UInt8(ascii: "x") {
+        keysLock.lock()
+        keyOctave = min(6, max(2, keyOctave + (key == UInt8(ascii: "z") ? -1 : 1)))
+        let o = keyOctave
+        keysLock.unlock()
+        out("\r\u{1B}[K  octave \(o)  (a = C\(o))")
+        return
+    }
+    guard let offset = keyOffsets[key] else { return }
+    let t = now()
+    keysLock.lock()
+    let note = (keyOctave + 1) * 12 + offset
+    // The first auto-repeat comes after the key-repeat delay (up to about half a second), the rest close together.
+    if let i = keyVoices.firstIndex(where: { $0.note == note }),
+       t - keyVoices[i].lastEvent < (keyVoices[i].events == 1 ? 0.6 : 0.15) {
+        keyVoices[i].lastEvent = t
+        keyVoices[i].events += 1
+        keysLock.unlock()
+        return
+    }
+    keyVoices.removeAll { $0.note == note }
+    keyVoices.append(KeyVoice(note: note, lastEvent: t))
+    keysLock.unlock()
+    out("\r\u{1B}[K  ♪ \(noteName(440 * pow(2, Double(note - 69) / 12)))")
+}
+
+func playKeys() {
+    guard isatty(STDIN_FILENO) == 1 else { usageError("--keys plays from the keyboard, so run it in a Terminal window.") }
+    var saved = termios()
+    tcgetattr(STDIN_FILENO, &saved)
+    var raw = saved
+    raw.c_lflag &= ~tcflag_t(ICANON | ECHO)     // keys arrive one at a time, unseen; ctrl-c still works
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw)
+    defer { tcsetattr(STDIN_FILENO, TCSANOW, &saved); out("\n") }
+
+    print("""
+    Keys: your keyboard plays the trackpad.
+
+       w e   t y u   o p        black keys
+      a s d f g h j k l ; '     white keys, from C
+
+      z / x  octave down / up     hold a key to hold the note     q or ctrl-c to stop
+    """)
+    fflush(stdout)
+    out("  octave \(keyOctave)  (a = C\(keyOctave))")
+
+    Thread {
+        var c: UInt8 = 0
+        while !interrupted() {
+            guard waitForInput(ms: 50), read(STDIN_FILENO, &c, 1) == 1 else { continue }
+            if c == UInt8(ascii: "q") || c == UInt8(ascii: "Q") { stopRequested = true; return }
+            if c == 27 {    // esc alone stops; arrow keys and other sequences are read and ignored
+                guard waitForInput(ms: 30) else { stopRequested = true; return }
+                var b: UInt8 = 0
+                while waitForInput(ms: 30), read(STDIN_FILENO, &b, 1) == 1 { if (0x40...0x7E).contains(b) && b != UInt8(ascii: "[") { break } }
+                continue
+            }
+            keyStruck(c)
+        }
+    }.start()
+
+    let fade = 0.45     // seconds for a released note to fall to about a third
+    let maxVoices = 3
+    var last = now()
+    while !interrupted() {
+        let t = now(), dt = t - last
+        last = t
+        keysLock.lock()
+        for i in keyVoices.indices where t - keyVoices[i].lastEvent > (keyVoices[i].events == 1 ? 0.6 : 0.15) || keyVoices[i].events == 1 {
+            keyVoices[i].elapsed += dt
+        }
+        keyVoices.removeAll { exp(-$0.elapsed / fade) < 0.05 }
+        let voices = Array(keyVoices.suffix(maxVoices))
+        keysLock.unlock()
+        guard !voices.isEmpty else { usleep(2000); continue }
+        let tones = voices.map { (hz: midiHz(Double($0.note)), amp: exp(-$0.elapsed / fade)) }
+        let level = Float(tones.map(\.amp).max()!)
+        let low = tones.map(\.hz).min()!
+        let seg = max(1, (0.01 * low).rounded()) / low
+        let t0 = mach_absolute_time()
+        play(tones, ms: seg * 1000, level: level)
+        waitUntil(t0 + UInt64(seg * ticksPerSecond))
+    }
+}
+
 // MARK: - Main
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -1663,6 +1773,7 @@ if flag("--help") || flag("-h") {
       nospeaker "any words"             just say something
       nospeaker --sweep                 a rising tone, 100 Hz to 4 kHz
       nospeaker --midi                  play it from a MIDI keyboard or any music app
+      nospeaker --keys                  play it from your Mac's keyboard
       --voice Daniel                    any voice from `say -v '?'`
       --dark                            white on black instead of black on white
       --plain                           no visuals
@@ -1682,6 +1793,7 @@ applyTheme(light: !flag("--dark"))
 let plain = flag("--plain")
 let wantsSweep = flag("--sweep")
 let wantsMIDI = flag("--midi")
+let wantsKeys = flag("--keys")
 preferExternal = flag("--external")
 if let unknown = args.first(where: { $0.hasPrefix("-") }) { usageError("\"\(unknown)\" isn't an option.") }
 
@@ -1692,10 +1804,12 @@ atexit { restoreTerminal() }
 motor = openMotor()
 motorPointer = Unmanaged.passUnretained(motor! as AnyObject).toOpaque()
 
-if wantsMIDI {
-    if wantsSweep || !args.isEmpty { usageError("--midi plays on its own: leave out --sweep and any words.") }
+if wantsMIDI || wantsKeys {
+    if wantsSweep || !args.isEmpty || (wantsMIDI && wantsKeys) {
+        usageError("\(wantsMIDI ? "--midi" : "--keys") plays on its own: leave out --sweep, any words, and the other of --midi and --keys.")
+    }
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
-    playMIDI()
+    if wantsMIDI { playMIDI() } else { playKeys() }
 } else if wantsSweep || !args.isEmpty {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
     if wantsSweep { print("sweeping 100 Hz → 4 kHz…"); sweep(seconds: 5) }
