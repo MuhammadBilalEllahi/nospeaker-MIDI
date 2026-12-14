@@ -71,10 +71,25 @@ cd nospeaker
 --external                           play through an external Magic Trackpad
 ```
 
-**MIDI.** `--midi` adds a MIDI input called "nospeaker" that GarageBand, Logic or any music app can play
-into, and it also listens to every MIDI keyboard that's connected. Up to three held notes sound at once, velocity
-sets loudness, and pitch bend (±2 semitones) and the sustain pedal work. The motor plays G2 to B7 (98 Hz to
-3.9 kHz), so notes outside that range move by octaves until they fit.
+**MIDI.** `--midi` adds a MIDI input called "nospeaker" that Logic, Ableton or any app that sends MIDI can
+play into, and it also listens to every MIDI keyboard that's connected. Up to three held notes sound at once,
+velocity sets loudness, and pitch bend (±2 semitones) and the sustain pedal work. The motor plays G2 to B7
+(98 Hz to 3.9 kHz), so notes outside that range move by octaves until they fit. Notes from C5 to C7 are the
+loudest and cleanest.
+
+No MIDI keyboard? Start `./nospeaker --midi` first, then play it with one of these:
+
+```text
+MidiKeys        free Mac app: a piano on screen, played with your Mac's keyboard
+                brew install --cask midikeys, then set its destination to nospeaker
+web keyboard    a MIDI keyboard web page in Chrome (Safari has no Web MIDI):
+                allow MIDI when it asks, then pick nospeaker as the output
+iPhone / iPad   any MIDI keyboard app, over Wi-Fi: on the Mac open Audio MIDI Setup,
+                Window > Show MIDI Studio > Network, and turn on a session.
+                nospeaker picks it up as soon as it connects
+```
+
+GarageBand can't send MIDI to other apps, so it can't play nospeaker.
 
 ## 04 / needs
 
