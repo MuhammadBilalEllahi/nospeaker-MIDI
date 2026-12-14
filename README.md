@@ -64,11 +64,17 @@ cd nospeaker
 ./nospeaker "hello there"            say anything
 ./nospeaker --voice Daniel "hello"   in another macOS voice
 ./nospeaker --sweep                  a rising tone, 100 Hz to 4 kHz
+./nospeaker --midi                   play it from a MIDI keyboard or any music app
 
 --dark                               white on black
 --plain                              no visuals, plain text
 --external                           play through an external Magic Trackpad
 ```
+
+**MIDI.** `--midi` adds a MIDI input called "nospeaker" that GarageBand, Logic or any music app can play
+into, and it also listens to every MIDI keyboard that's connected. Up to three held notes sound at once, velocity
+sets loudness, and pitch bend (±2 semitones) and the sustain pedal work. The motor plays G2 to B7 (98 Hz to
+3.9 kHz), so notes outside that range move by octaves until they fit.
 
 ## 04 / needs
 

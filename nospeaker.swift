@@ -7,6 +7,7 @@
 //   nospeaker                      the show: about a minute and a half, in the terminal
 //   nospeaker "any words"          say something
 //   nospeaker --sweep              a rising tone from 100 Hz to 4 kHz
+//   nospeaker --midi               play it from a MIDI keyboard or any music app
 //   options                        --voice <name> (any voice from `say -v '?'`), --dark, --plain, --external
 //
 // How it talks: macOS's own voice (`say`) speaks the line into memory. Every 10 ms, linear prediction finds
@@ -19,6 +20,7 @@
 
 import AVFoundation
 import CoreAudio
+import CoreMIDI
 import Darwin
 import IOKit
 import Foundation
@@ -1530,6 +1532,117 @@ func signOff(seconds: Int, actuations: Int) {
     print("")
 }
 
+// MARK: - MIDI
+
+/// What the MIDI thread has heard, read by the playing loop. Notes are kept in the order they were pressed.
+struct MIDIState {
+    var held: [(note: Int, velocity: Int)] = []
+    var sustained: Set<Int> = []    // released while the sustain pedal was down
+    var sustain = false
+    var bend = 0.0                  // in semitones, ±2
+}
+var midiState = MIDIState()
+let midiLock = NSLock()
+func midi(_ f: (inout MIDIState) -> Void) { midiLock.lock(); f(&midiState); midiLock.unlock() }
+
+/// The motor's usable range, G2 to B7. Notes outside it are moved by octaves until they fit.
+let midiLowHz = 98.0, midiHighHz = 3951.07
+func midiHz(_ note: Double) -> Double {
+    var f = 440 * pow(2, (note - 69) / 12)
+    while f < midiLowHz { f *= 2 }
+    while f > midiHighHz { f /= 2 }
+    return f
+}
+
+/// One MIDI 1.0 channel message: note on/off, sustain, all notes off, pitch bend.
+func handleMIDI(status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+    let note = Int(d1)
+    switch status & 0xF0 {
+    case 0x90 where d2 > 0:
+        midi { s in
+            s.held.removeAll { $0.note == note }
+            s.sustained.remove(note)
+            s.held.append((note, Int(d2)))
+        }
+        print("  ♪ \(noteName(440 * pow(2, Double(note - 69) / 12)))  velocity \(d2)")
+    case 0x80, 0x90:
+        midi { s in
+            if s.sustain { s.sustained.insert(note) } else { s.held.removeAll { $0.note == note } }
+        }
+    case 0xB0 where d1 == 64:
+        midi { s in
+            s.sustain = d2 >= 64
+            if !s.sustain { s.held.removeAll { s.sustained.contains($0.note) }; s.sustained = [] }
+        }
+    case 0xB0 where d1 == 120 || d1 == 123:
+        midi { s in s.held = []; s.sustained = [] }
+    case 0xE0:
+        let value = Int(d1) | Int(d2) << 7
+        midi { s in s.bend = Double(value - 8192) / 8192 * 2 }
+    default: break
+    }
+}
+
+/// Reads MIDI 1.0 messages out of a list of Universal MIDI Packets.
+func receiveMIDI(_ list: UnsafePointer<MIDIEventList>) {
+    for packet in list.unsafeSequence() {
+        for word in packet.words() where word >> 28 == 0x2 {
+            handleMIDI(status: UInt8(word >> 16 & 0xFF), UInt8(word >> 8 & 0x7F), UInt8(word & 0x7F))
+        }
+    }
+}
+
+/// Plays the trackpad from MIDI: a virtual input called "nospeaker" for any music app, and every MIDI
+/// keyboard that's connected (or gets connected). The last three notes held sound together.
+func playMIDI() {
+    var client = MIDIClientRef()
+    var inPort = MIDIPortRef()
+    var destination = MIDIEndpointRef()
+    var connected = Set<MIDIEndpointRef>()
+    func connectSources() {
+        for i in 0..<MIDIGetNumberOfSources() {
+            let src = MIDIGetSource(i)
+            if src != 0 && !connected.contains(src) && MIDIPortConnectSource(inPort, src, nil) == noErr {
+                connected.insert(src)
+                var name: Unmanaged<CFString>?
+                MIDIObjectGetStringProperty(src, kMIDIPropertyDisplayName, &name)
+                print("  listening to \(name?.takeRetainedValue() as String? ?? "a MIDI source")")
+            }
+        }
+    }
+    let status = MIDIClientCreateWithBlock("nospeaker" as CFString, &client) { note in
+        if note.pointee.messageID == .msgSetupChanged { DispatchQueue.main.async { connectSources() } }
+    }
+    guard status == noErr,
+          MIDIDestinationCreateWithProtocol(client, "nospeaker" as CFString, ._1_0, &destination, { list, _ in receiveMIDI(list) }) == noErr,
+          MIDIInputPortCreateWithProtocol(client, "nospeaker in" as CFString, ._1_0, &inPort, { list, _ in receiveMIDI(list) }) == noErr
+    else { fail("macOS wouldn't set up MIDI (error \(status)).", headline: "nospeaker can't play MIDI.") }
+
+    print("MIDI: play notes into \"nospeaker\" from any music app, or from a connected keyboard.")
+    print("  range G2 to B7 (98 Hz to 3.9 kHz); notes outside it move by octaves. ctrl-c to stop.")
+    connectSources()
+
+    let maxVoices = 3
+    while !interrupted() {
+        // Let the main queue run, for keyboards connected while playing.
+        RunLoop.main.run(mode: .default, before: Date())
+        var notes: [(note: Int, velocity: Int)] = [], bend = 0.0
+        midi { s in notes = Array(s.held.suffix(maxVoices)); bend = s.bend }
+        guard !notes.isEmpty else { usleep(2000); continue }
+        let tones = notes.map { (hz: midiHz(Double($0.note) + bend), amp: 1.0) }
+        let loudest = Double(notes.map(\.velocity).max()!) / 127
+        let level = Float(0.35 + 0.65 * loudest)
+        // About 10 ms, cut at a whole number of cycles of the lowest note so segments join without a click.
+        let low = tones.map(\.hz).min()!
+        let seg = max(1, (0.01 * low).rounded()) / low
+        let t0 = mach_absolute_time()
+        play(tones, ms: seg * 1000, level: level)
+        live { $0.noteName = noteName(tones.last!.hz) }
+        waitUntil(t0 + UInt64(seg * ticksPerSecond))
+    }
+    MIDIClientDispose(client)
+}
+
 // MARK: - Main
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -1549,6 +1662,7 @@ if flag("--help") || flag("-h") {
       nospeaker                         the show (space skips a part, q goes to the end)
       nospeaker "any words"             just say something
       nospeaker --sweep                 a rising tone, 100 Hz to 4 kHz
+      nospeaker --midi                  play it from a MIDI keyboard or any music app
       --voice Daniel                    any voice from `say -v '?'`
       --dark                            white on black instead of black on white
       --plain                           no visuals
@@ -1567,6 +1681,7 @@ if let v = voiceName, !voiceExists(v) {
 applyTheme(light: !flag("--dark"))
 let plain = flag("--plain")
 let wantsSweep = flag("--sweep")
+let wantsMIDI = flag("--midi")
 preferExternal = flag("--external")
 if let unknown = args.first(where: { $0.hasPrefix("-") }) { usageError("\"\(unknown)\" isn't an option.") }
 
@@ -1577,7 +1692,11 @@ atexit { restoreTerminal() }
 motor = openMotor()
 motorPointer = Unmanaged.passUnretained(motor! as AnyObject).toOpaque()
 
-if wantsSweep || !args.isEmpty {
+if wantsMIDI {
+    if wantsSweep || !args.isEmpty { usageError("--midi plays on its own: leave out --sweep and any words.") }
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+    playMIDI()
+} else if wantsSweep || !args.isEmpty {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
     if wantsSweep { print("sweeping 100 Hz → 4 kHz…"); sweep(seconds: 5) }
     if !args.isEmpty {
