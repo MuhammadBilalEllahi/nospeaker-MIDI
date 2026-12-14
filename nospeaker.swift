@@ -9,6 +9,7 @@
 //   nospeaker --sweep              a rising tone from 100 Hz to 4 kHz
 //   nospeaker --midi               play it from a MIDI keyboard or any music app
 //   nospeaker --keys               play it from the Mac's own keyboard
+//   nospeaker --web                play it from a piano page in the browser
 //   options                        --voice <name> (any voice from `say -v '?'`), --dark, --plain, --external
 //
 // How it talks: macOS's own voice (`say`) speaks the line into memory. Every 10 ms, linear prediction finds
@@ -1623,6 +1624,13 @@ func playMIDI() {
     print("  range G2 to B7 (98 Hz to 3.9 kHz); notes outside it move by octaves. ctrl-c to stop.")
     connectSources()
 
+    playHeldNotes()
+    MIDIClientDispose(client)
+}
+
+/// Plays the notes held in `midiState` until stopped: the last three together, loudest velocity sets the level.
+/// Shared by --midi and --web.
+func playHeldNotes() {
     let maxVoices = 3
     while !interrupted() {
         // Let the main queue run, for keyboards connected while playing.
@@ -1641,8 +1649,251 @@ func playMIDI() {
         live { $0.noteName = noteName(tones.last!.hz) }
         waitUntil(t0 + UInt64(seg * ticksPerSecond))
     }
-    MIDIClientDispose(client)
 }
+
+// MARK: - Web (a piano page in the browser)
+
+/// The newest message number seen for each note. Each press and release is its own request, and the browser
+/// may deliver two of them out of order; an older one is dropped so a note can't get stuck on.
+var webSeq = [Int: Int]()
+
+/// Answers one request from the piano page. Only paths under the secret token are answered, so other web
+/// pages open in the browser can't play the trackpad.
+func webRespond(_ fd: Int32, token: String) {
+    var on: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    var tv = timeval(tv_sec: 2, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var request = [UInt8](), buf = [UInt8](repeating: 0, count: 2048)
+    while request.count < 16384 {
+        let n = read(fd, &buf, buf.count)
+        if n <= 0 { break }
+        request += buf[0..<n]
+        if request.suffix(4) == Array("\r\n\r\n".utf8) || String(decoding: request, as: UTF8.self).contains("\r\n\r\n") { break }
+    }
+    let line = String(decoding: request.prefix { $0 != 13 && $0 != 10 }, as: UTF8.self).split(separator: " ")
+    var status = "404 Not Found", type = "text/plain", body = "not found"
+    if line.count >= 2, let url = URLComponents(string: String(line[1])), url.path.hasPrefix("/\(token)/") {
+        let action = String(url.path.dropFirst(token.count + 2))
+        var q = [String: Int]()
+        for item in url.queryItems ?? [] { if let v = item.value.flatMap({ Int($0) }) { q[item.name] = v } }
+        status = "204 No Content"; body = ""
+        switch action {
+        case "":
+            status = "200 OK"; type = "text/html; charset=utf-8"; body = pianoPage
+        case "on", "off":
+            guard let n = q["n"], (0...127).contains(n) else { status = "400 Bad Request"; break }
+            let seq = q["s"] ?? 0
+            midiLock.lock()
+            let fresh = seq >= (webSeq[n] ?? -1)
+            if fresh { webSeq[n] = seq }
+            midiLock.unlock()
+            if fresh {
+                if action == "on" { handleMIDI(status: 0x90, UInt8(n), UInt8(min(127, max(1, q["v"] ?? 100)))) }
+                else { handleMIDI(status: 0x80, UInt8(n), 0) }
+            }
+        case "panic":
+            handleMIDI(status: 0xB0, 123, 0)
+        default:
+            status = "404 Not Found"; body = "not found"
+        }
+    }
+    let head = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    let bytes = Array((head + body).utf8)
+    var off = 0
+    while off < bytes.count {
+        let n = bytes[off...].withUnsafeBytes { write(fd, $0.baseAddress!, $0.count) }
+        if n <= 0 { break }
+        off += n
+    }
+    close(fd)
+}
+
+/// Plays the trackpad from a piano page in the browser. The page is served on this Mac only (127.0.0.1),
+/// and it opens by itself.
+func playWeb() {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    var yes: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var port: UInt16 = 0
+    for p in UInt16(8970)...8989 {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = p.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        if bound == 0 { port = p; break }
+    }
+    guard fd >= 0, port != 0, listen(fd, 32) == 0 else {
+        fail("No free port between 8970 and 8989 for the piano page. Close whatever is using them and try again.",
+             headline: "nospeaker can't start the piano page.")
+    }
+    let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16)
+    let address = "http://127.0.0.1:\(port)/\(token)/"
+    Thread {
+        while !stopRequested {
+            let c = accept(fd, nil, nil)
+            if c >= 0 { DispatchQueue.global(qos: .userInteractive).async { webRespond(c, token: String(token)) } }
+        }
+    }.start()
+
+    print("Web: a piano in your browser plays the trackpad.")
+    print("  \(address)")
+    print("  opening it now. Only this Mac can reach it. ctrl-c to stop.")
+    fflush(stdout)
+    let opener = Process()
+    opener.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    opener.arguments = [address]
+    try? opener.run()
+    playHeldNotes()
+    close(fd)
+}
+
+let pianoPage = #"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nospeaker · piano</title>
+<style>
+  :root { --ink: #111; --paper: #fff; --dim: #888; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #eee; --paper: #111; --dim: #777; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+         gap: 28px; padding: 24px; background: var(--paper); color: var(--ink);
+         font: 14px/1.5 ui-monospace, "SF Mono", Menlo, monospace; user-select: none; -webkit-user-select: none; }
+  h1 { margin: 0; font-size: 14px; letter-spacing: .2em; font-weight: 700; }
+  .sub { color: var(--dim); margin-top: 4px; }
+  header { text-align: center; }
+  .bar { display: flex; gap: 12px; align-items: center; }
+  button { font: inherit; color: var(--ink); background: none; border: 1px solid var(--ink); padding: 4px 12px; cursor: pointer; }
+  button:hover { background: var(--ink); color: var(--paper); }
+  #note { min-width: 9ch; text-align: center; font-weight: 700; }
+  .piano { position: relative; display: flex; height: 220px; width: min(100%, 980px); touch-action: none; }
+  .white { flex: 1; border: 1px solid var(--ink); border-right: none; background: var(--paper); position: relative;
+           display: flex; align-items: flex-end; justify-content: center; padding-bottom: 8px; color: var(--dim); font-size: 11px; }
+  .white:last-of-type { border-right: 1px solid var(--ink); }
+  .black { position: absolute; top: 0; height: 60%; background: var(--ink); z-index: 2; border: 1px solid var(--ink);
+           display: flex; align-items: flex-end; justify-content: center; padding-bottom: 6px; color: var(--paper); font-size: 10px; }
+  .white.down { background: var(--ink); color: var(--paper); }
+  .black.down { background: var(--dim); }
+  .quiet { opacity: .45; }
+  footer { color: var(--dim); text-align: center; max-width: 70ch; }
+  #status.off { color: #c33; }
+</style>
+</head>
+<body>
+<header>
+  <h1>NO SPEAKER · PIANO</h1>
+  <div class="sub">every note you hear comes from the trackpad's haptic motor</div>
+</header>
+<div class="bar">
+  <button id="down" title="octave down (z)">‹ octave</button>
+  <span id="note">C4–B6</span>
+  <button id="up" title="octave up (x)">octave ›</button>
+</div>
+<div class="piano" id="piano"></div>
+<footer>
+  click or touch the keys (slide to glide, lower on a key is louder), or play
+  <b>a s d f g h j k l ; '</b> with <b>w e t y u o p</b> for the black keys · <b>z x</b> octave<br>
+  the faded keys are outside the motor's range and play an octave in · <span id="status">connected</span>
+</footer>
+<script>
+const base = location.pathname;          // the secret path this page came from
+let seq = 0, low = 60;                   // the piano shows three octaves from `low`
+const names = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+const name = n => names[n % 12] + (Math.floor(n / 12) - 1);
+const status = document.getElementById("status");
+function send(path) {
+  fetch(base + path + (path.includes("?") ? "&" : "?") + "s=" + (++seq), { cache: "no-store" })
+    .then(() => { status.textContent = "connected"; status.className = ""; })
+    .catch(() => { status.textContent = "not connected: is nospeaker --web still running?"; status.className = "off"; });
+}
+const sounding = new Map();              // note -> how many fingers/keys hold it
+function noteOn(n, v) {
+  sounding.set(n, (sounding.get(n) || 0) + 1);
+  if (sounding.get(n) === 1) send(`on?n=${n}&v=${v}`);
+  paint(); document.getElementById("note").textContent = name(n);
+}
+function noteOff(n) {
+  const c = (sounding.get(n) || 0) - 1;
+  if (c > 0) { sounding.set(n, c); return; }
+  if (sounding.delete(n)) send(`off?n=${n}`);
+  paint();
+}
+function allOff() { sounding.clear(); fingers.clear(); typed.clear(); send("panic"); paint(); }
+
+const piano = document.getElementById("piano");
+function build() {
+  piano.innerHTML = "";
+  const whites = [];
+  for (let n = low; n < low + 36; n++) if (![1,3,6,8,10].includes(n % 12)) whites.push(n);
+  whites.forEach(n => {
+    const k = document.createElement("div");
+    k.className = "white"; k.dataset.n = n; k.textContent = n % 12 === 0 ? name(n) : "";
+    piano.appendChild(k);
+  });
+  const w = 100 / whites.length;
+  whites.forEach((n, i) => {
+    if ([0,2,5,7,9].includes(n % 12) && n + 1 < low + 36) {
+      const k = document.createElement("div");
+      k.className = "black"; k.dataset.n = n + 1;
+      k.style.left = `calc(${(i + 1) * w}% - ${w * 0.3}%)`; k.style.width = `${w * 0.6}%`;
+      piano.appendChild(k);
+    }
+  });
+  piano.querySelectorAll("[data-n]").forEach(k => { const n = +k.dataset.n; if (n < 43 || n > 107) k.classList.add("quiet"); });
+  document.getElementById("note").textContent = `${name(low)}–${name(low + 35)}`;
+  paint();
+}
+function paint() { piano.querySelectorAll("[data-n]").forEach(k => k.classList.toggle("down", sounding.has(+k.dataset.n))); }
+function shift(by) { const next = Math.min(84, Math.max(36, low + by)); if (next !== low) { allOff(); low = next; build(); } }
+document.getElementById("down").onclick = () => shift(-12);
+document.getElementById("up").onclick = () => shift(12);
+
+// Pointer: each finger holds one note; sliding moves it to the key under the finger.
+const fingers = new Map();
+function keyAt(x, y) { const el = document.elementFromPoint(x, y); return el && el.dataset && el.dataset.n ? el : null; }
+function velocityAt(el, y) { const r = el.getBoundingClientRect(); return Math.round(50 + 77 * Math.min(1, Math.max(0, (y - r.top) / r.height))); }
+piano.addEventListener("pointerdown", e => {
+  const k = keyAt(e.clientX, e.clientY); if (!k) return;
+  piano.setPointerCapture(e.pointerId);
+  const n = +k.dataset.n; fingers.set(e.pointerId, n); noteOn(n, velocityAt(k, e.clientY));
+});
+piano.addEventListener("pointermove", e => {
+  if (!fingers.has(e.pointerId)) return;
+  const k = keyAt(e.clientX, e.clientY); if (!k) return;
+  const n = +k.dataset.n, was = fingers.get(e.pointerId);
+  if (n !== was) { fingers.set(e.pointerId, n); noteOn(n, velocityAt(k, e.clientY)); noteOff(was); }
+});
+const lift = e => { if (fingers.has(e.pointerId)) { noteOff(fingers.get(e.pointerId)); fingers.delete(e.pointerId); } };
+piano.addEventListener("pointerup", lift);
+piano.addEventListener("pointercancel", lift);
+
+// Keyboard: the same layout as nospeaker --keys, but here a key held is really held.
+const layout = { a:0, w:1, s:2, e:3, d:4, f:5, t:6, g:7, y:8, h:9, u:10, j:11, k:12, o:13, l:14, p:15, ";":16, "'":17 };
+const typed = new Map();
+addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+  const key = e.key.toLowerCase();
+  if (key === "z") return shift(-12);
+  if (key === "x") return shift(12);
+  if (!(key in layout) || typed.has(key)) return;
+  e.preventDefault();
+  const n = low + 12 + layout[key];         // the middle octave on screen
+  typed.set(key, n); noteOn(n, 110);
+});
+addEventListener("keyup", e => { const key = e.key.toLowerCase(); if (typed.has(key)) { noteOff(typed.get(key)); typed.delete(key); } });
+addEventListener("blur", allOff);
+document.addEventListener("visibilitychange", () => { if (document.hidden) allOff(); });
+addEventListener("pagehide", () => navigator.sendBeacon(base + "panic"));
+build();
+</script>
+</body>
+</html>
+"""#
 
 // MARK: - Keys (the Mac's keyboard as a piano)
 
@@ -1774,6 +2025,7 @@ if flag("--help") || flag("-h") {
       nospeaker --sweep                 a rising tone, 100 Hz to 4 kHz
       nospeaker --midi                  play it from a MIDI keyboard or any music app
       nospeaker --keys                  play it from your Mac's keyboard
+      nospeaker --web                   play it from a piano page in your browser
       --voice Daniel                    any voice from `say -v '?'`
       --dark                            white on black instead of black on white
       --plain                           no visuals
@@ -1794,6 +2046,7 @@ let plain = flag("--plain")
 let wantsSweep = flag("--sweep")
 let wantsMIDI = flag("--midi")
 let wantsKeys = flag("--keys")
+let wantsWeb = flag("--web")
 preferExternal = flag("--external")
 if let unknown = args.first(where: { $0.hasPrefix("-") }) { usageError("\"\(unknown)\" isn't an option.") }
 
@@ -1804,12 +2057,12 @@ atexit { restoreTerminal() }
 motor = openMotor()
 motorPointer = Unmanaged.passUnretained(motor! as AnyObject).toOpaque()
 
-if wantsMIDI || wantsKeys {
-    if wantsSweep || !args.isEmpty || (wantsMIDI && wantsKeys) {
-        usageError("\(wantsMIDI ? "--midi" : "--keys") plays on its own: leave out --sweep, any words, and the other of --midi and --keys.")
-    }
+let instruments = [(wantsMIDI, "--midi"), (wantsKeys, "--keys"), (wantsWeb, "--web")].filter(\.0).map(\.1)
+if !instruments.isEmpty {
+    if instruments.count > 1 { usageError("pick one of \(instruments.joined(separator: ", ")).") }
+    if wantsSweep || !args.isEmpty { usageError("\(instruments[0]) plays on its own: leave out --sweep and any words.") }
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
-    if wantsMIDI { playMIDI() } else { playKeys() }
+    if wantsMIDI { playMIDI() } else if wantsKeys { playKeys() } else { playWeb() }
 } else if wantsSweep || !args.isEmpty {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
     if wantsSweep { print("sweeping 100 Hz → 4 kHz…"); sweep(seconds: 5) }

@@ -66,6 +66,7 @@ cd nospeaker
 ./nospeaker --sweep                  a rising tone, 100 Hz to 4 kHz
 ./nospeaker --midi                   play it from a MIDI keyboard or any music app
 ./nospeaker --keys                   play it from your Mac's keyboard
+./nospeaker --web                    play it from a piano page in your browser
 
 --dark                               white on black
 --plain                              no visuals, plain text
@@ -89,6 +90,11 @@ loudest and cleanest.
 
 Notes fade like a plucked string. Hold a key and the note holds: a terminal can't see a key being let go, so
 nospeaker listens for the key's auto-repeat instead. Up to three notes sound at once.
+
+**Web.** `--web` opens a piano page in your browser (any browser, Safari too) that plays the trackpad. Click or
+touch the keys, slide across them to glide, or play the same keys as `--keys`. Here a held key really holds, since
+a browser sees a key being let go. The page is served on your Mac only (127.0.0.1), at a secret address, so no
+other machine or web page can play it.
 
 No MIDI keyboard but want a piano on screen, or to play from your phone? Start `./nospeaker --midi` first,
 then play it with one of these:
